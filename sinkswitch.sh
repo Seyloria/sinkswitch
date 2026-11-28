@@ -4,6 +4,7 @@
 # written by Seyloria
 
 exclude_ids=()
+toggle_mode=false
 
 notify_mode="none"
 use_nick=false
@@ -60,6 +61,12 @@ OPTIONS:
 
   -nick                        Show sink nicknames instead of descriptions.
 
+  -toggle                      Switch to the next available output in toggle.conf
+                                without opening the menu. Without a file, sort by
+                                node.name. To set a custom order, list node.name values
+                                in order in ${XDG_CONFIG_HOME:-$HOME/.config}/sinkswitch/toggle.conf
+                                or put toggle.conf next to the script.
+
   -notify                      Send notification using notify-send (Libnotify).
   
   -notify-hypr                 Send notification using hyprctl (Hyprland Native).
@@ -109,6 +116,10 @@ EOF
       ;;
     -nick)
       use_nick=true
+      shift
+      ;;
+    -toggle)
+      toggle_mode=true
       shift
       ;;
     -color-selection)
@@ -182,8 +193,44 @@ is_excluded() {
 # Search order: next to the script (symlinks resolved), then the config dir.
 # The first file found is used.
 script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/sinkswitch"
+
+toggle_names=()
+toggle_file=""
+if [[ "$toggle_mode" == true ]]; then
+    for f in "$config_dir/toggle.conf" "$script_dir/toggle.conf"; do
+        if [[ -f "$f" ]]; then
+            toggle_file="$f"
+            break
+        fi
+    done
+
+    if [[ -n "$toggle_file" ]]; then
+        declare -A listed_toggle_names
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%%#*}"
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -n "$line" ]] || continue
+            [[ -z "${listed_toggle_names[$line]}" ]] || continue
+            listed_toggle_names["$line"]=1
+            toggle_names+=("$line")
+        done < "$toggle_file" || exit 1
+
+        if (( ${#toggle_names[@]} == 0 )); then
+            printf 'Error: No output devices listed in %s\n' "$toggle_file" >&2
+            exit 1
+        fi
+    fi
+
+    # Serialize overlapping hotkey invocations within the audio session.
+    [[ -n "$XDG_RUNTIME_DIR" ]] || mkdir -p "$config_dir" || exit 1
+    exec {toggle_lock}>"${XDG_RUNTIME_DIR:-$config_dir}/sinkswitch-toggle.lock" || exit 1
+    flock "$toggle_lock" || exit 1
+fi
+
 exclude_file=""
-for f in "$script_dir/excludes.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/sinkswitch/excludes.conf"; do
+for f in "$script_dir/excludes.conf" "$config_dir/excludes.conf"; do
     if [[ -f "$f" ]]; then
         exclude_file="$f"
         break
@@ -209,6 +256,7 @@ get_prop() {
 
 # Stores all the sinks
 declare -A sinks
+declare -A sink_ids_by_name
 
 # Stores the currently active default sink ID
 default_sink=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | awk 'NR==1 {gsub(",", "", $2); print $2}')
@@ -225,7 +273,16 @@ while read -r id; do
     grep -qE 'media\.class = "Audio/Sink"[[:space:]]*$' <<< "$info" || continue
 
     node_name=$(get_prop node.name "$info")
-    [[ -n "${exclude_names[$node_name]}" ]] && continue
+    if [[ "$toggle_mode" == true ]]; then
+        [[ -n "$node_name" ]] || continue
+        if [[ -z "$toggle_file" ]]; then
+            [[ -n "${exclude_names[$node_name]}" ]] && continue
+            is_excluded "$id" && continue
+        fi
+        sink_ids_by_name["$node_name"]="$id"
+    elif [[ -n "$node_name" ]]; then
+        [[ -n "${exclude_names[$node_name]}" ]] && continue
+    fi
 
     name=""
     [[ "$use_nick" == true ]] && name=$(get_prop node.nick "$info")
@@ -239,6 +296,48 @@ done < <(
   sed -n '/Sinks:/,/Sources:/p;/Filters:/,/Streams:/p' |
   sed -nE 's/^[^0-9]*([0-9]+)\. .*/\1/p'
 )
+
+switch_sink() {
+    local id="$1"
+    wpctl set-default "$id" || return 1
+    if [[ "$notify_mode" != "none" ]]; then
+        send_notification "Default audio output switched to: ${sinks[$id]}"
+    fi
+}
+
+if [[ "$toggle_mode" == true ]]; then
+    if [[ -z "$toggle_file" && ${#sink_ids_by_name[@]} -gt 0 ]]; then
+        mapfile -t toggle_names < <(printf '%s\n' "${!sink_ids_by_name[@]}" | LC_ALL=C sort)
+    fi
+
+    available_ids=()
+    for node_name in "${toggle_names[@]}"; do
+        id="${sink_ids_by_name[$node_name]}"
+        [[ -n "$id" ]] && available_ids+=("$id")
+    done
+
+    if (( ${#available_ids[@]} == 0 )); then
+        if [[ -n "$toggle_file" ]]; then
+            printf 'Error: No output devices from %s are available\n' "$toggle_file" >&2
+        else
+            printf 'Error: No output devices are available\n' >&2
+        fi
+        exit 1
+    fi
+
+    next_index=0
+    for i in "${!available_ids[@]}"; do
+        if [[ "${available_ids[$i]}" == "$default_sink" ]]; then
+            next_index=$(( (i + 1) % ${#available_ids[@]} ))
+            break
+        fi
+    done
+
+    new_default="${available_ids[$next_index]}"
+    [[ "$new_default" == "$default_sink" ]] && exit 0
+    switch_sink "$new_default"
+    exit $?
+fi
 
 # Builds the fzf selection (stable sorted version)
 fzf_input=()
@@ -270,9 +369,4 @@ selected=$(printf '%s\n' "${fzf_input[@]}" | fzf \
 # Extract the selected and new default sink ID
 new_default="${selected%%|*}"
 
-# Set new default sink or on error exit with error code
-wpctl set-default "$new_default" || exit 1
-
-if [[ "$notify_mode" != "none" ]]; then
-    send_notification "Default audio output switched to: ${sinks[$new_default]}"
-fi
+switch_sink "$new_default"

@@ -179,6 +179,7 @@ All available options and flags:
 | `-color-selection <color>` | Choose what color your selection should have |
 | `-dflag <marker/symbol>` | Choose a fixed-width marker/symbol for the current default sink |
 | `-exclude <ids>` | Hide device IDs from the menu (comma-separated list). Run `wpctl status` to find IDs. |
+| `-toggle` | Switch to the next available output without opening the menu |
 | `-nick` | Show sink nicknames instead of descriptions (adds `--nick` flag to wpctl)<br>For advanced renaming see the [Rename outputs (sinks)](#abc-rename-outputs-sinks) segment |
 | `-notify` | Send a desktop notification (using notify-send) when sink changes |
 | `-notify-hypr` | Send a Hyprland native notification (using hyprctl) when sink changes |
@@ -208,6 +209,32 @@ sinkswitch -notify-hypr
 
 # Combine multiple options
 sinkswitch -exclude 45,60 -sync -notify-hypr -nick -dflag ⦿
+```
+
+## Cycle outputs with a hotkey
+
+Without a configuration file, `-toggle` cycles through available outputs sorted by their PipeWire `node.name`, applying `excludes.conf` and `-exclude`. The sort order is independent of the current device IDs.
+
+For a custom order, run `wpctl status` to find your output IDs, then run `wpctl inspect <id>` for each output to find its `node.name`. Create `~/.config/sinkswitch/toggle.conf` (or use `$XDG_CONFIG_HOME/sinkswitch/toggle.conf` if set) and add one `node.name` per line, in the order you want to cycle through them.
+
+```text
+# Example node names. Replace these with your own.
+alsa_output.pci-0000_00_1f.3.analog-stereo
+alsa_output.usb-Example_Headset-00.analog-stereo
+```
+
+You can also place `toggle.conf` next to the script. The user configuration takes priority, and a custom list determines which outputs are eligible. Both orders survive reboot because each invocation looks up the current PipeWire IDs by name. Disconnected outputs are skipped and rejoin at their usual position when available. The last output wraps to the first, and a default outside the list starts at the first available entry.
+
+Bind `sinkswitch -toggle` directly to a key. Toggle mode uses `flock` from util-linux and runs without a terminal or fzf. Add `-notify` or `-notify-hypr` for desktop feedback.
+
+```ini
+# Hyprland (hyprland.conf)
+bind = , XF86Tools, exec, ~/scripts/sinkswitch.sh -toggle -notify-hypr
+```
+
+```lua
+-- Hyprland (hyprland.lua)
+hl.bind("XF86Tools", hl.dsp.exec_cmd("~/scripts/sinkswitch.sh -toggle -notify-hypr"))
 ```
 
 ## :no_entry_sign: Exclude/Hide certain outputs(sinks)
